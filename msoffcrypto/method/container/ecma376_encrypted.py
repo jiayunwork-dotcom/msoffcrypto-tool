@@ -1,4 +1,6 @@
 import io
+import os
+import shutil
 from datetime import datetime
 from struct import pack
 
@@ -163,6 +165,7 @@ class DirectoryEntry:
         mt=0,
         loc=0,
         content=b"",
+        size_override=None,
     ):
         self.Name = name
         self.Type = _type
@@ -176,6 +179,9 @@ class DirectoryEntry:
         self.ModificationTime = mt
         self.StartingSectorLocation = loc
         self.Content = content
+        # When the content stays on an external spool instead of being held in
+        # ``Content``, its declared size is taken from here.
+        self.SizeOverride = size_override
 
     def write_header_to(self, obuf):
         """
@@ -215,7 +221,10 @@ class DirectoryEntry:
         self.write_filetime(obuf, self.CreationTime)
         self.write_filetime(obuf, self.ModificationTime)
 
-        obuf.write(pack("<IQ", self.StartingSectorLocation, len(self.Content)))
+        content_size = (
+            self.SizeOverride if self.SizeOverride is not None else len(self.Content)
+        )
+        obuf.write(pack("<IQ", self.StartingSectorLocation, content_size))
 
     def write_filetime(self, obuf, ft):
         # Write the lower 32 bits and upper 32 bits, in this order.
@@ -355,11 +364,56 @@ class ECMA376EncryptedLayout:
 
 
 class ECMA376Encrypted:
-    def __init__(self, encryptedPackage=b"", encryptionInfo=b""):
+    def __init__(
+        self,
+        encryptedPackage=b"",
+        encryptionInfo=b"",
+        streamContents=None,
+        packageSpool=None,
+    ):
         self._header = self._get_default_header()
         self._dirs = self._get_directory_entries()
 
+        if streamContents is not None:
+            # Use the actual bytes carried by the source OLE for every stream
+            # other than EncryptedPackage/EncryptionInfo.
+            for path, content in streamContents.items():
+                self._set_stream_content(path, content)
+
+        self._packageSpool = packageSpool
+        self._packageSize = len(encryptedPackage)
         self.set_payload(encryptedPackage, encryptionInfo)
+
+    @classmethod
+    def from_spool(cls, packageSpool, encryptionInfo, streamContents, packageSize):
+        r"""
+        Build a container whose ``EncryptedPackage`` payload stays on disk.
+
+        ``packageSpool`` is a seekable binary stream holding the authenticated
+        payload; ``packageSize`` is its exact length.  The payload is only read
+        back in bounded chunks when the container is written, so large packages
+        never have to be buffered in memory.
+        """
+        container = cls(
+            encryptionInfo=encryptionInfo,
+            streamContents=streamContents,
+            packageSpool=packageSpool,
+        )
+        container._packageSize = packageSize
+        container._dirs[DSPos.iEncryptionPackage].SizeOverride = packageSize
+        return container
+
+    def _set_stream_content(self, path, content):
+        r"""
+        Replace the content of one of the fixed DataSpaces/Version streams,
+        addressed by its OLE path (a tuple of path components).
+        """
+        leaf_name = path[-1]
+        for directory in self._dirs:
+            if directory.Name == leaf_name:
+                directory.Content = content
+                return
+        raise ValueError("Unknown OLE stream path: {}".format(path))
 
     def write_to(self, obuf):
         """
@@ -374,6 +428,16 @@ class ECMA376Encrypted:
 
         # Finalize and write to client buffer.
         obuf.write(_obuf.getvalue())
+
+    def write_spooled_to(self, obuf, chunk_size=64 * 1024):
+        r"""
+        Write the container straight to a seekable binary stream.
+
+        Unlike :meth:`write_to`, the whole container is never materialized in
+        memory: the (potentially large) ``EncryptedPackage`` payload is copied
+        from its on-disk spool in chunks no larger than ``chunk_size``.
+        """
+        self._write_to(obuf, chunk_size=chunk_size)
 
     def set_payload(self, encryptedPackage, encryptionInfo):
         self._dirs[DSPos.iEncryptionPackage].Content = encryptedPackage
@@ -481,7 +545,7 @@ class ECMA376Encrypted:
 
         return directories
 
-    def _write_to(self, obuf):
+    def _write_to(self, obuf, chunk_size=64 * 1024):
         layout = ECMA376EncryptedLayout(self._header.sectorSize)
 
         self._set_sector_locations_of_streams(layout)
@@ -508,7 +572,7 @@ class ECMA376Encrypted:
 
         # Zero out the output buffer; some sections pad, some sections don't ... but we need the buffer to have the proper size
         # so we can jump around
-        obuf.write(b"\0" * layout.totalSize)
+        self._seek_sparse(obuf, layout.totalSize)
         obuf.seek(0)
 
         self._header.write_to(obuf)
@@ -518,7 +582,21 @@ class ECMA376Encrypted:
         self._write_MiniFAT(obuf, layout)
 
         self._write_directory_entries(obuf, layout)
-        self._write_Content(obuf, layout)
+        self._write_Content(obuf, layout, chunk_size)
+
+    @staticmethod
+    def _seek_sparse(obuf, size):
+        r"""
+        Reserve ``size`` bytes in a seekable stream without materializing them.
+
+        Regular files support sparse seeking; in-memory buffers get explicit
+        zero padding (existing behaviour).
+        """
+        if isinstance(obuf, io.BytesIO):
+            obuf.write(b"\0" * size)
+        else:
+            obuf.seek(size - 1, os.SEEK_SET)
+            obuf.write(b"\0")
 
     def _write_directory_entries(self, obuf, layout: ECMA376EncryptedLayout):
         obuf.seek(layout.offsetDirectoryEntries)
@@ -532,17 +610,30 @@ class ECMA376Encrypted:
                 "Buffer did not advance as expected when writing out directory entries"
             )
 
-    def _write_Content(self, obuf, layout: ECMA376EncryptedLayout):
+    def _write_Content(self, obuf, layout: ECMA376EncryptedLayout, chunk_size=64 * 1024):
         for d in self._dirs:
-            size = len(d.Content)
+            size = self._directory_content_size(d)
 
             if size:
                 if size <= 4096:  # Small content goes in the minifat section
                     obuf.seek(layout.offsetMiniData(d.StartingSectorLocation))
-                    obuf.write(d.Content)
+                    self._write_directory_content(d, obuf, chunk_size)
                 else:
                     obuf.seek(layout.offsetData(d.StartingSectorLocation))
-                    obuf.write(d.Content)
+                    self._write_directory_content(d, obuf, chunk_size)
+
+    def _directory_content_size(self, directory):
+        if directory is self._dirs[DSPos.iEncryptionPackage] and self._packageSpool is not None:
+            return self._packageSize
+        return len(directory.Content)
+
+    def _write_directory_content(self, directory, obuf, chunk_size):
+        if directory is self._dirs[DSPos.iEncryptionPackage] and self._packageSpool is not None:
+            spool = self._packageSpool
+            spool.seek(0)
+            shutil.copyfileobj(spool, obuf, chunk_size)
+        else:
+            obuf.write(directory.Content)
 
     def _write_FAT_start(self, obuf, layout: ECMA376EncryptedLayout):
         v = ([SectorTypes.DIFSECT] * layout.difatSectorNum) + (
@@ -690,7 +781,8 @@ class ECMA376Encrypted:
 
         layout.directoryEntrySectorNum = self._get_block_num(len(self._dirs), 4)
         layout.encryptionPackageSectorNum = self._get_block_num(
-            len(self._dirs[DSPos.iEncryptionPackage].Content), layout.sectorSize
+            self._directory_content_size(self._dirs[DSPos.iEncryptionPackage]),
+            layout.sectorSize,
         )
 
     def _get_MiniFAT_sector_number(self, size):

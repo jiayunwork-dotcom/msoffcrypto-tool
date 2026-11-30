@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import logging
 import shutil
@@ -12,11 +13,44 @@ import olefile
 from msoffcrypto import exceptions
 from msoffcrypto.format import base
 from msoffcrypto.format.common import _parse_encryptionheader, _parse_encryptionverifier
-from msoffcrypto.method.ecma376_agile import ECMA376Agile
+from msoffcrypto.method.container.ecma376_encrypted import ECMA376Encrypted
+from msoffcrypto.method.ecma376_agile import (
+    ALGORITHM_HASH,
+    ECMA376Agile,
+)
 from msoffcrypto.method.ecma376_standard import ECMA376Standard
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
+
+#: OLE layout of an Agile-encrypted OOXML package.  Every path other than
+#: EncryptionInfo must be carried over verbatim by a rekey operation.
+_AGILE_OLE_PATHS = frozenset(
+    [
+        ("EncryptedPackage",),
+        ("EncryptionInfo",),
+        ("\x06DataSpaces", "Version"),
+        ("\x06DataSpaces", "DataSpaceMap"),
+        ("\x06DataSpaces", "DataSpaceInfo", "StrongEncryptionDataSpace"),
+        (
+            "\x06DataSpaces",
+            "TransformInfo",
+            "StrongEncryptionTransform",
+            "\x06Primary",
+        ),
+    ]
+)
+
+#: Maximum single read while streaming the payload through the HMAC.  All
+#: in-memory buffering performed by the rekey itself (stream chunks, the OLE
+#: writer's sector/directory buffers, descriptor XML) stays well below the
+#: shared 1 MiB budget; the authenticated payload and the output container are
+#: spooled to temporary files.  olefile's own stream materialization and any
+#: caller-provided streams are outside this budget.
+_REKEY_CHUNK_SIZE = 64 * 1024
+
+_PASSWORD_KEY_ENCRYPTOR_URI = "http://schemas.microsoft.com/office/2006/keyEncryptor/password"
+_CERTIFICATE_KEY_ENCRYPTOR_URI = "http://schemas.microsoft.com/office/2006/keyEncryptor/certificate"
 
 
 def _is_ooxml(file):
@@ -157,11 +191,13 @@ class OOXMLFile(base.BaseOfficeFile):
 
             try:
                 with self.file.openstream("EncryptionInfo") as stream:
-                    self.type, self.info = _parseinfo(stream)
+                    self.encryption_info_bytes = stream.read()
             except IOError:
                 raise exceptions.FileFormatError(
                     "Supposed to be an encrypted OOXML file, but no EncryptionInfo stream found"
                 )
+
+            self.type, self.info = _parseinfo(io.BytesIO(self.encryption_info_bytes))
 
             logger.debug("OOXMLFile.type: {}".format(self.type))
 
@@ -177,6 +213,7 @@ class OOXMLFile(base.BaseOfficeFile):
         elif _is_ooxml(file):
             self.type = "plain"
             self.file = file
+            self.encryption_info_bytes = None
         else:
             raise exceptions.FileFormatError("Unsupported file format")
 
@@ -370,6 +407,221 @@ class OOXMLFile(base.BaseOfficeFile):
             raise exceptions.EncryptionError("Unable to encrypt this file")
 
         outfile.write(buf)
+
+    def rekey(self, outfile, *, current_password, new_password):
+        r"""
+        Rotate the password wrapping of an Agile-encrypted OOXML package
+        without decrypting its payload.
+
+        ``current_password`` is verified against the existing password key
+        encapsulation (no prior :meth:`load_key` call is needed) and the whole
+        ``EncryptedPackage`` stream, including its 8-byte length header, is
+        authenticated against the stored HMAC.  A fresh password salt and a new
+        ``<p:encryptedKey>`` encapsulation are then generated for
+        ``new_password``; the payload ciphertext, the ``keyData`` encryption
+        parameters and the data-integrity fields are all preserved, so the
+        payload HMAC stays valid over the exact same bytes.  Every other OLE
+        stream keeps its original path and content.
+
+        ``outfile`` only needs to support ``write()``.  On any failure nothing
+        is written to it (it stays at zero bytes).
+
+        Args:
+            outfile: writable binary stream receiving the new OLE container.
+            current_password: the password currently protecting the file.
+            new_password: replacement password; must differ from
+                ``current_password`` and both must be non-empty strings.
+
+        Raises:
+            ValueError: if either password is empty or not a string, or both
+                passwords are equal.
+            DecryptionError: if the file is not Agile, uses more than one key
+                encapsulation (e.g. an additional certificate encryptor), or
+                its OLE layout is not the standard Agile layout.
+            InvalidKeyError: if the current password is wrong, the payload
+                HMAC does not match, or the delivered ciphertext cannot be
+                confirmed to be the authenticated one.
+        """
+        if not isinstance(current_password, str) or not isinstance(new_password, str):
+            raise ValueError("Passwords must be strings")
+        if not current_password or not new_password:
+            raise ValueError("Passwords must be non-empty")
+        if current_password == new_password:
+            raise ValueError("current_password and new_password must differ")
+
+        if self.type != "agile":
+            raise exceptions.DecryptionError(
+                "Rekey is only supported for ECMA-376 Agile encryption"
+            )
+
+        agile_info = self._parse_agile_descriptor()
+        self._check_single_password_encryptor(agile_info)
+        self._check_agile_ole_layout()
+
+        # Verify the current password via its verifier hash.  This derives the
+        # intermediate key in the same step.
+        info = self.info
+        if not ECMA376Agile.verify_password(
+            current_password,
+            info["passwordSalt"],
+            info["passwordHashAlgorithm"],
+            info["encryptedVerifierHashInput"],
+            info["encryptedVerifierHashValue"],
+            info["spinValue"],
+            info["passwordKeyBits"],
+        ):
+            raise exceptions.InvalidKeyError("Current password is incorrect")
+
+        secret_key = ECMA376Agile.makekey_from_password(
+            current_password,
+            info["passwordSalt"],
+            info["passwordHashAlgorithm"],
+            info["encryptedKeyValue"],
+            info["spinValue"],
+            info["passwordKeyBits"],
+        )
+
+        with tempfile.TemporaryFile() as payload_spool, tempfile.TemporaryFile() as container_spool:
+            # One single read of the source: the exact bytes that pass the HMAC
+            # are spooled to disk and later embedded verbatim, so re-reading a
+            # source that changed underneath us cannot deliver different bytes.
+            with self.file.openstream("EncryptedPackage") as stream:
+                payload_digest, payload_size = ECMA376Agile.verify_and_spool(
+                    secret_key,
+                    info["keyDataSalt"],
+                    info["keyDataHashAlgorithm"],
+                    info["keyDataBlockSize"],
+                    info["encryptedHmacKey"],
+                    info["encryptedHmacValue"],
+                    stream,
+                    payload_spool,
+                    max_request=_REKEY_CHUNK_SIZE,
+                )
+
+            new_encryption_info = self._build_rekeyed_encryption_info(
+                agile_info, new_password, secret_key
+            )
+
+            stream_contents = self._read_passthrough_streams()
+
+            container = ECMA376Encrypted.from_spool(
+                payload_spool,
+                new_encryption_info,
+                stream_contents,
+                payload_size,
+            )
+            container.write_spooled_to(
+                container_spool, chunk_size=_REKEY_CHUNK_SIZE
+            )
+
+            # Confirm the container we are about to deliver really embeds the
+            # authenticated payload, byte for byte.
+            container_spool.seek(0)
+            if not self._container_embeds_payload(
+                container_spool,
+                payload_size,
+                payload_digest,
+                info["keyDataHashAlgorithm"],
+            ):
+                raise exceptions.InvalidKeyError(
+                    "Could not confirm the output contains the verified ciphertext"
+                )
+
+            container_spool.seek(0)
+            shutil.copyfileobj(container_spool, outfile, _REKEY_CHUNK_SIZE)
+
+    def _parse_agile_descriptor(self):
+        """Parse the retained EncryptionInfo bytes (8-byte header + XML)."""
+        return parseString(self.encryption_info_bytes[8:])
+
+    @staticmethod
+    def _check_single_password_encryptor(descriptor):
+        encryptors = descriptor.getElementsByTagName("keyEncryptor")
+        password_nodes = descriptor.getElementsByTagNameNS(
+            _PASSWORD_KEY_ENCRYPTOR_URI, "encryptedKey"
+        )
+        certificate_nodes = descriptor.getElementsByTagNameNS(
+            _CERTIFICATE_KEY_ENCRYPTOR_URI, "encryptedKey"
+        )
+        if len(password_nodes) != 1 or certificate_nodes or len(encryptors) != 1:
+            raise exceptions.DecryptionError("Rekey requires exactly one password key encapsulation")
+
+    def _check_agile_ole_layout(self):
+        actual = frozenset(tuple(path) for path in self.file.listdir(streams=True, storages=False))
+        if actual != _AGILE_OLE_PATHS:
+            raise exceptions.DecryptionError("Unexpected OLE stream layout for an Agile-encrypted package")
+
+    def _read_passthrough_streams(self):
+        """Read every OLE stream except EncryptionInfo/EncryptedPackage."""
+        contents = {}
+        for path in self.file.listdir(streams=True, storages=False):
+            if tuple(path) in (("EncryptedPackage",), ("EncryptionInfo",)):
+                continue
+            with self.file.openstream(path) as stream:
+                contents[tuple(path)] = stream.read()
+        return contents
+
+    def _build_rekeyed_encryption_info(self, descriptor, new_password, secret_key):
+        """Return the new EncryptionInfo bytes (header + updated XML)."""
+        info = self.info
+        (
+            params,
+            encrypted_verifier_input,
+            encrypted_verifier_value,
+            encrypted_key_value,
+            _secret_key,
+        ) = ECMA376Agile.generate_password_encryptor(
+            new_password,
+            spin_count=info["spinValue"],
+            hash_algorithm=info["passwordHashAlgorithm"],
+            key_bits=info["passwordKeyBits"],
+            block_size=info["keyDataBlockSize"],
+            salt_size=len(info["passwordSalt"]),
+            # The payload, keyData and integrity fields are retained, so the
+            # intermediate key protecting them must stay the same.
+            secret_key=secret_key,
+        )
+
+        node = descriptor.getElementsByTagNameNS(_PASSWORD_KEY_ENCRYPTOR_URI, "encryptedKey")[0]
+        node.setAttribute("saltValue", base64.b64encode(params.saltValue).decode())
+        node.setAttribute(
+            "encryptedVerifierHashInput",
+            base64.b64encode(encrypted_verifier_input).decode(),
+        )
+        node.setAttribute(
+            "encryptedVerifierHashValue",
+            base64.b64encode(encrypted_verifier_value).decode(),
+        )
+        node.setAttribute("encryptedKeyValue", base64.b64encode(encrypted_key_value).decode())
+
+        xml_bytes = descriptor.toxml(encoding="UTF-8")
+        # Keep the original 8-byte EncryptionInfo version header.
+        return self.encryption_info_bytes[:8] + xml_bytes
+
+    @staticmethod
+    def _container_embeds_payload(container_spool, payload_size, payload_digest, hash_algorithm):
+        """Open the freshly written container and compare its payload."""
+        hash_func = ALGORITHM_HASH.get(hash_algorithm, hashlib.sha1)
+        try:
+            ole = olefile.OleFileIO(container_spool)
+        except Exception:
+            return False
+        try:
+            with ole.openstream("EncryptedPackage") as stream:
+                hasher = hash_func()
+                total = 0
+                while True:
+                    chunk = stream.read(_REKEY_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    total += len(chunk)
+        except Exception:
+            ole.close()
+            return False
+        else:
+            ole.close()
+            return total == payload_size and hasher.digest() == payload_digest
 
     def is_encrypted(self):
         """

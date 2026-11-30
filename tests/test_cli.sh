@@ -85,3 +85,46 @@ if msoffcrypto-tool --authenticated -p Password1234_ inputs/ecma376standard_pass
     exit 1
 fi
 [ ! -e /tmp/authenticated_standard.docx ]
+
+# Rekey (Agile only); passwords come from the environment
+
+export MSOFFCRYPTO_OLD_PASSWORD=Password1234_
+export MSOFFCRYPTO_NEW_PASSWORD=R3k3y!Secret
+
+msoffcrypto-tool --rekey inputs/example_password.docx /tmp/rekeyed.docx
+msoffcrypto-tool --test /tmp/rekeyed.docx && : ; [ $? = 0 ]
+# New password opens it; authenticated decryption reproduces the plaintext.
+msoffcrypto-tool --authenticated -p R3k3y!Secret /tmp/rekeyed.docx /tmp/rekeyed_plain.docx
+diff /tmp/rekeyed_plain.docx outputs/example.docx
+# Old password must no longer work.
+if msoffcrypto-tool --authenticated -p Password1234_ /tmp/rekeyed.docx /tmp/rekeyed_old.docx 2>/dev/null; then
+    exit 1
+fi
+[ ! -e /tmp/rekeyed_old.docx ]
+
+# IN and OUT may be the same path; the output is replaced atomically.
+cp inputs/example_password.xlsx /tmp/rekey_same.xlsx
+msoffcrypto-tool --rekey /tmp/rekey_same.xlsx /tmp/rekey_same.xlsx
+msoffcrypto-tool --authenticated -p R3k3y!Secret /tmp/rekey_same.xlsx /tmp/rekey_same_plain.xlsx
+diff /tmp/rekey_same_plain.xlsx outputs/example.xlsx
+
+# Standard encryption is rejected: no output created, non-zero exit.
+if msoffcrypto-tool --rekey inputs/ecma376standard_password.docx /tmp/rekeyed_standard.docx 2>/dev/null; then
+    exit 1
+fi
+[ ! -e /tmp/rekeyed_standard.docx ]
+
+# Wrong current password: existing OUT is left untouched.
+printf 'ORIGINAL' > /tmp/rekeyed_existing.docx
+if MSOFFCRYPTO_OLD_PASSWORD=wrong msoffcrypto-tool --rekey inputs/example_password.docx /tmp/rekeyed_existing.docx 2>/dev/null; then
+    exit 1
+fi
+[ "$(cat /tmp/rekeyed_existing.docx)" = "ORIGINAL" ]
+
+# Missing environment variables: non-zero exit, nothing created.
+unset MSOFFCRYPTO_NEW_PASSWORD
+if msoffcrypto-tool --rekey inputs/example_password.docx /tmp/rekeyed_noenv.docx 2>/dev/null; then
+    exit 1
+fi
+[ ! -e /tmp/rekeyed_noenv.docx ]
+export MSOFFCRYPTO_NEW_PASSWORD=R3k3y!Secret

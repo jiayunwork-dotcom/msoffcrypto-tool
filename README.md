@@ -80,6 +80,27 @@ To password-protect a document, use `-e` flag along with `-p` flag:
 msoffcrypto-tool -e -p Passw0rd plain.docx encrypted.docx
 ```
 
+#### Rekeying an Agile-encrypted document (Agile only)
+
+`--rekey` replaces the password wrapping of an ECMA-376 Agile document without
+touching the encrypted payload: a new random salt and a new password key
+encapsulation are written, while the `EncryptedPackage` ciphertext (including
+its length header), the encryption parameters and the integrity HMAC are all
+preserved. The passwords are read from environment variables, never from the
+command line:
+
+```
+export MSOFFCRYPTO_OLD_PASSWORD=Passw0rd
+export MSOFFCRYPTO_NEW_PASSWORD=N3wPassw0rd
+msoffcrypto-tool --rekey encrypted.docx rekeyed.docx
+```
+
+`IN` and `OUT` may be the same path, in which case the file is atomically
+replaced on success. On failure (wrong old password, tampered ciphertext, a
+non-Agile document, or more than one key encapsulation) the tool exits
+non-zero, reports the reason on stderr without echoing either password, leaves
+an existing `OUT` untouched and does not create a missing one.
+
 ### As library
 
 Password and more key types are supported with library functions.
@@ -186,6 +207,40 @@ with open("plain.xlsx", "rb") as f:
 
 # Do stuff with encrypted buffer; it contains an OLE container with an encrypted stream
 ...
+```
+
+#### Rekeying (OOXML Agile only)
+
+`OOXMLFile.rekey()` rotates the password of an already Agile-encrypted
+document. The current password is verified internally (no `load_key()` call is
+needed) and the payload HMAC is checked, then a new password salt and key
+encapsulation are generated. The encrypted payload itself is never decrypted
+and is embedded byte for byte, so the original HMAC stays valid. `outfile`
+only needs to support `write()`:
+
+```python
+from msoffcrypto.format.ooxml import OOXMLFile
+
+with open("encrypted.docx", "rb") as f:
+    file = OOXMLFile(f)
+    with open("rekeyed.docx", "wb") as out:
+        file.rekey(
+            out,
+            current_password="Passw0rd",
+            new_password="N3wPassw0rd",
+        )
+```
+
+The two passwords must be different, non-empty strings (otherwise
+`ValueError`). Only Agile files carrying exactly one password key encapsulation
+are accepted; other formats or additional encapsulations raise
+`DecryptionError`, and a wrong current password or a failed payload HMAC raises
+`InvalidKeyError` with nothing written to `outfile`. The rekeyed file can be
+opened with the new password and fails with the old one:
+
+```python
+file = OOXMLFile(open("rekeyed.docx", "rb"))
+file.load_key(password="N3wPassw0rd", verify_password=True)  # succeeds
 ```
 
 ## Supported encryption methods

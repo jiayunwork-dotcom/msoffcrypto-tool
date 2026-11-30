@@ -2,6 +2,7 @@
 Unreleased
 ==========
 
+  * Add Agile password rekeying: `OOXMLFile.rekey(outfile, current_password=..., new_password=...)` and `msoffcrypto-tool --rekey IN OUT` (passwords read from `MSOFFCRYPTO_OLD_PASSWORD`/`MSOFFCRYPTO_NEW_PASSWORD`) rotate the password encapsulation with a fresh salt without decrypting the payload. The `EncryptedPackage` bytes (including the length header), the encryption parameters and the integrity HMAC are preserved, every other OLE stream is carried over verbatim, and the output is written atomically. Only Agile files with exactly one password key encapsulation are accepted.
   * Add authenticated Agile decryption: `OOXMLFile.decrypt(outfile, authenticated=True)` and `msoffcrypto-tool --authenticated` verify the payload HMAC on the exact bytes being decrypted, enforce the declared plaintext length, and only deliver output after all checks (including a valid OOXML/ZIP structure) pass. The CLI writes atomically to `OUT` (or stdout) and fails without touching `OUT` on any error.
   * `decrypt()` now accepts `authenticated` on every format; non-Agile formats raise `msoffcrypto.exceptions.DecryptionError`.
 

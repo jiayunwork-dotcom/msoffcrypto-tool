@@ -623,6 +623,148 @@ class ECMA376Agile:
             )
 
     @staticmethod
+    def generate_password_encryptor(
+        password,
+        salt_value=None,
+        spin_count=100000,
+        hash_algorithm="SHA512",
+        key_bits=256,
+        block_size=16,
+        salt_size=16,
+        secret_key=None,
+    ):
+        r"""
+        Build a fresh password key encapsulation (the ``<p:encryptedKey>``
+        element of an Agile EncryptionInfo descriptor) for ``password``.
+
+        A new random password salt is generated unless ``salt_value`` is given.
+        When ``secret_key`` is provided it is reused verbatim (as required by a
+        rekey, where the payload and its integrity fields stay untouched);
+        otherwise a new random intermediate key is generated.
+
+        Returns ``(params, verifier_hash_input, verifier_hash_value, key_value,
+        secret_key)`` where ``params`` is an
+        :class:`ECMA376AgileCipherParams` carrying the salt and the chosen
+        algorithms.
+        """
+        params = ECMA376AgileCipherParams()
+        params.hashName = hash_algorithm
+        params.keyBits = key_bits
+        params.blockSize = block_size
+        params.saltSize = salt_size
+        params.saltValue = _get_salt(salt_value, salt_size)
+
+        h = ECMA376Agile._derive_iterated_hash_from_password(
+            password, params.saltValue, params.hashName, spin_count
+        ).digest()
+
+        key1 = ECMA376Agile._derive_encryption_key(
+            h, blkKey_VerifierHashInput, params.hashName, params.keyBits
+        )
+        key2 = ECMA376Agile._derive_encryption_key(
+            h, blkKey_encryptedVerifierHashValue, params.hashName, params.keyBits
+        )
+        key3 = ECMA376Agile._derive_encryption_key(
+            h, blkKey_encryptedKeyValue, params.hashName, params.keyBits
+        )
+
+        verifierHashInput = _random_buffer(params.saltSize)
+        verifierHashInput = _resize_buffer(
+            verifierHashInput,
+            _round_up(len(verifierHashInput), params.blockSize),
+        )
+
+        encryptedVerifierHashInput = _encrypt_aes_cbc(
+            verifierHashInput, key1, params.saltValue
+        )
+
+        hashedVerifier = _get_hash_func(params.hashName)(verifierHashInput).digest()
+        hashedVerifier = _resize_buffer(
+            hashedVerifier, _round_up(len(hashedVerifier), params.blockSize)
+        )
+
+        encryptedVerifierHashValue = _encrypt_aes_cbc(
+            hashedVerifier, key2, params.saltValue
+        )
+
+        if secret_key is None:
+            secret_key = _random_buffer(params.saltSize)
+            secret_key = _normalize_key(secret_key, params.keyBits // 8)
+        elif len(secret_key) != params.keyBits // 8:
+            raise exceptions.EncryptionError(
+                "The supplied secret key does not match the declared key size"
+            )
+
+        encryptedKeyValue = _encrypt_aes_cbc(secret_key, key3, params.saltValue)
+
+        return (
+            params,
+            encryptedVerifierHashInput,
+            encryptedVerifierHashValue,
+            encryptedKeyValue,
+            secret_key,
+        )
+
+    @staticmethod
+    def verify_and_spool(
+        secretKey,
+        keyDataSalt,
+        keyDataHashAlgorithm,
+        keyDataBlockSize,
+        encryptedHmacKey,
+        encryptedHmacValue,
+        stream,
+        spool,
+        max_request=64 * 1024,
+    ):
+        r"""
+        Verify the Agile payload HMAC in a single pass while copying the exact
+        authenticated bytes to ``spool``.
+
+        Every byte read from ``stream``, including the 8-byte plaintext-length
+        header, is fed into the HMAC and written straight through to ``spool``
+        without being accumulated in memory.  The source stream is therefore
+        read exactly once: whatever bytes pass verification are the bytes that
+        get delivered, even if the underlying source changes while it is being
+        re-read.  Reads never request more than ``max_request`` bytes at a time.
+
+        On success ``spool`` holds a byte-for-byte copy of the
+        ``EncryptedPackage`` stream and its position is at EOF.  Any failure
+        raises :class:`msoffcrypto.exceptions.InvalidKeyError`; callers are
+        responsible for discarding the partial spool.
+        """
+        hmacKey, hmacValue, hashCalc = ECMA376Agile._get_integrity_parameters(
+            secretKey,
+            keyDataSalt,
+            keyDataHashAlgorithm,
+            keyDataBlockSize,
+            encryptedHmacKey,
+            encryptedHmacValue,
+        )
+        msg_hmac = hmac.new(hmacKey, digestmod=hashCalc)
+        hasher = hashCalc()
+        total = 0
+
+        while True:
+            chunk = stream.read(max_request)
+            if not chunk:
+                break
+            msg_hmac.update(chunk)
+            hasher.update(chunk)
+            spool.write(chunk)
+            total += len(chunk)
+
+        if total < 8:
+            raise exceptions.InvalidKeyError(
+                "EncryptedPackage stream is truncated or has been modified"
+            )
+
+        if not hmac.compare_digest(msg_hmac.digest(), hmacValue):
+            raise exceptions.InvalidKeyError("Payload integrity verification failed")
+
+        return hasher.digest(), total
+
+    @staticmethod
     def makekey_from_privkey(privkey, encryptedKeyValue):
         privkey = serialization.load_pem_private_key(
             privkey.read(), password=None, backend=default_backend()
