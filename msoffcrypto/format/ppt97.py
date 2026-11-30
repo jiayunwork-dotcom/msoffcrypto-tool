@@ -604,7 +604,12 @@ class Ppt97File(base.BaseOfficeFile):
         else:
             raise exceptions.InvalidKeyError("Failed to verify password")
 
-    def decrypt(self, outfile):
+    def decrypt(self, outfile, authenticated=False):
+        if authenticated:
+            raise exceptions.DecryptionError(
+                "Authenticated decryption is only supported for Agile encryption"
+            )
+
         # Current User Stream
         self.data.currentuser.seek(0)
         currentuser = _parseCurrentUser(self.data.currentuser)

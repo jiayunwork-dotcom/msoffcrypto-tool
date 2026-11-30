@@ -466,17 +466,16 @@ class ECMA376Agile:
         return acutal_hash == expected_hash
 
     @staticmethod
-    def verify_integrity(
+    def _get_integrity_parameters(
         secretKey,
         keyDataSalt,
         keyDataHashAlgorithm,
         keyDataBlockSize,
         encryptedHmacKey,
         encryptedHmacValue,
-        stream,
     ):
         r"""
-        Return True if the HMAC of the data payload is valid.
+        Return ``(hmacKey, hmacValue, hashCalc)`` used to authenticate the payload.
         """
         # NOTE: See https://docs.microsoft.com/en-us/openspecs/office_file_formats/ms-offcrypto/63d9c262-82b9-4fa3-a06d-d087b93e3b00
 
@@ -490,11 +489,138 @@ class ECMA376Agile:
         hmacKey = _decrypt_aes_cbc(encryptedHmacKey, secretKey, iv1)
         hmacValue = _decrypt_aes_cbc(encryptedHmacValue, secretKey, iv2)
 
+        return hmacKey, hmacValue, hashCalc
+
+    @staticmethod
+    def verify_integrity(
+        secretKey,
+        keyDataSalt,
+        keyDataHashAlgorithm,
+        keyDataBlockSize,
+        encryptedHmacKey,
+        encryptedHmacValue,
+        stream,
+    ):
+        r"""
+        Return True if the HMAC of the data payload is valid.
+        """
+        hmacKey, hmacValue, hashCalc = ECMA376Agile._get_integrity_parameters(
+            secretKey,
+            keyDataSalt,
+            keyDataHashAlgorithm,
+            keyDataBlockSize,
+            encryptedHmacKey,
+            encryptedHmacValue,
+        )
+
         msg_hmac = hmac.new(hmacKey, stream.read(), hashCalc)
         actualHmac = msg_hmac.digest()
         stream.seek(0)
 
         return hmacValue == actualHmac
+
+    @staticmethod
+    def decrypt_authenticated(
+        secretKey,
+        keyDataSalt,
+        keyDataHashAlgorithm,
+        keyDataBlockSize,
+        encryptedHmacKey,
+        encryptedHmacValue,
+        stream,
+        outfile,
+    ):
+        r"""
+        Authenticate and decrypt an ``EncryptedPackage`` stream in a single pass.
+
+        The HMAC covers every byte of the stream from its start to EOF, including
+        the 8-byte plaintext-length header.  Decryption happens on exactly the
+        bytes that are fed into the HMAC, so the caller never has to re-read the
+        stream (which may have changed) and never receives plaintext that was not
+        authenticated.
+
+        Ciphertext and plaintext are staged in small, bounded buffers: reads never
+        request more than 64 KiB at a time and each Agile segment is at most
+        4096 bytes.  ``outfile`` only needs to support ``write()``.
+
+        Raises:
+            InvalidKeyError: if the HMAC does not match, if the ciphertext length
+                does not match the declared plaintext length, or if the stream is
+                truncated.
+        """
+        # NOTE: See https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-offcrypto/9e61da63-8ddb-4c0a-b25d-f85d990f44c8
+        SEGMENT_LENGTH = 4096
+        BLOCK_SIZE = 16
+        MAX_REQUEST = 64 * 1024
+
+        hmacKey, hmacValue, hashCalc = ECMA376Agile._get_integrity_parameters(
+            secretKey,
+            keyDataSalt,
+            keyDataHashAlgorithm,
+            keyDataBlockSize,
+            encryptedHmacKey,
+            encryptedHmacValue,
+        )
+        msg_hmac = hmac.new(hmacKey, digestmod=hashCalc)
+
+        def read_exact(size):
+            """Read exactly ``size`` bytes, tolerating short reads.
+
+            Every byte read is also fed into the HMAC, including the length
+            header.  A short read is never treated as EOF.
+            """
+            chunks = []
+            remaining = size
+            while remaining:
+                chunk = stream.read(min(remaining, MAX_REQUEST))
+                if not chunk:
+                    raise exceptions.InvalidKeyError(
+                        "EncryptedPackage stream is truncated or has been modified"
+                    )
+                msg_hmac.update(chunk)
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
+
+        (totalSize,) = unpack("<Q", read_exact(8))
+        logger.debug("totalSize: {}".format(totalSize))
+
+        remaining = totalSize
+        produced = 0
+        segment = 0
+        while remaining:
+            plainLength = min(SEGMENT_LENGTH, remaining)
+            # An Agile segment is AES-CBC encrypted and padded up to the block
+            # size; the padding is not part of the plaintext.
+            cipherLength = _round_up(plainLength, BLOCK_SIZE)
+            ciphertext = read_exact(cipherLength)
+
+            iv = hashCalc(keyDataSalt + pack("<I", segment)).digest()
+            iv = iv[:keyDataBlockSize]
+            plaintext = _decrypt_aes_cbc(ciphertext, secretKey, iv)
+
+            outfile.write(plaintext[:plainLength])
+            produced += plainLength
+            remaining -= plainLength
+            segment += 1
+
+        # Drain whatever is left so the HMAC covers the stream up to EOF.  Any
+        # trailing ciphertext means the payload is longer than declared.
+        trailing = 0
+        while True:
+            chunk = stream.read(MAX_REQUEST)
+            if not chunk:
+                break
+            msg_hmac.update(chunk)
+            trailing += len(chunk)
+
+        if not hmac.compare_digest(msg_hmac.digest(), hmacValue):
+            raise exceptions.InvalidKeyError("Payload integrity verification failed")
+
+        if trailing or produced != totalSize:
+            raise exceptions.InvalidKeyError(
+                "Encrypted payload length does not match the declared length"
+            )
 
     @staticmethod
     def makekey_from_privkey(privkey, encryptedKeyValue):

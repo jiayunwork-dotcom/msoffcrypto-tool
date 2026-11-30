@@ -1,4 +1,10 @@
 
+Unreleased
+==========
+
+  * Add authenticated Agile decryption: `OOXMLFile.decrypt(outfile, authenticated=True)` and `msoffcrypto-tool --authenticated` verify the payload HMAC on the exact bytes being decrypted, enforce the declared plaintext length, and only deliver output after all checks (including a valid OOXML/ZIP structure) pass. The CLI writes atomically to `OUT` (or stdout) and fails without touching `OUT` on any error.
+  * `decrypt()` now accepts `authenticated` on every format; non-Agile formats raise `msoffcrypto.exceptions.DecryptionError`.
+
 v5.4.1 / 2024-05-25
 ===================
 

@@ -14,7 +14,7 @@ class BaseOfficeFile(ABC):
         pass
 
     @abc.abstractmethod
-    def decrypt(self, outfile):
+    def decrypt(self, outfile, authenticated=False):
         pass
 
     @abc.abstractmethod

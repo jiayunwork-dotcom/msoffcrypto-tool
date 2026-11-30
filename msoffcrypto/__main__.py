@@ -1,7 +1,10 @@
 import argparse
 import getpass
 import logging
+import os
+import stat
 import sys
+import tempfile
 
 import olefile
 
@@ -53,9 +56,60 @@ group = parser.add_mutually_exclusive_group(required=True)
 group.add_argument("-p", "--password", nargs="?", const="", dest="password", help="password text")
 group.add_argument("-t", "--test", dest="test_encrypted", action="store_true", help="test if the file is encrypted")
 parser.add_argument("-e", dest="encrypt", action="store_true", help="encryption mode (default is false)")
+parser.add_argument(
+    "--authenticated",
+    dest="authenticated",
+    action="store_true",
+    help="verify the Agile payload HMAC before writing any plaintext (Agile only)",
+)
 parser.add_argument("-v", dest="verbose", action="store_true", help="print verbose information")
 parser.add_argument("infile", nargs="?", type=argparse.FileType("rb"), help="input file")
-parser.add_argument("outfile", nargs="?", type=argparse.FileType("wb"), help="output file (if blank, stdout is used)")
+parser.add_argument("outfile", nargs="?", help="output file (if blank, stdout is used)")
+
+
+def _decrypt_to_stdout(file, authenticated):
+    ifWIN32SetBinary(sys.stdout)
+    outfile = sys.stdout.buffer if hasattr(sys.stdout, "buffer") else sys.stdout
+    if authenticated:
+        file.decrypt(outfile, authenticated=True)
+    else:
+        file.decrypt(outfile)
+    outfile.flush()
+
+
+def _decrypt_to_path(file, path, authenticated):
+    """Decrypt to ``path``.
+
+    With ``authenticated`` the plaintext is staged next to ``path`` and only
+    atomically moved into place once every check has passed, so a failure leaves
+    an existing ``path`` untouched and never creates a new one.
+    """
+    if not authenticated:
+        with open(path, "wb") as outfile:
+            file.decrypt(outfile)
+        return
+
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp_path = tempfile.mkstemp(prefix=".msoffcrypto-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as outfile:
+            file.decrypt(outfile, authenticated=True)
+            outfile.flush()
+            os.fsync(outfile.fileno())
+        # Keep the permissions of an existing output file; mkstemp creates 0600.
+        try:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+        except OSError:
+            mode = None
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def main():
@@ -80,13 +134,6 @@ def main():
     else:
         password = getpass.getpass()
 
-    if args.outfile is None:
-        ifWIN32SetBinary(sys.stdout)
-        if hasattr(sys.stdout, "buffer"):  # For Python 2
-            args.outfile = sys.stdout.buffer
-        else:
-            args.outfile = sys.stdout
-
     if args.encrypt:
         if not _is_ooxml(args.infile):
             raise exceptions.FileFormatError("Not an OOXML file")
@@ -94,15 +141,38 @@ def main():
         # OOXML is the only format we support for encryption
         file = OOXMLFile(args.infile)
 
-        file.encrypt(password, args.outfile)
-    else:
-        if not olefile.isOleFile(args.infile):
-            raise exceptions.FileFormatError("Not an OLE file")
+        if args.outfile is None:
+            ifWIN32SetBinary(sys.stdout)
+            outfile = sys.stdout.buffer if hasattr(sys.stdout, "buffer") else sys.stdout
+        else:
+            outfile = open(args.outfile, "wb")
+        try:
+            file.encrypt(password, outfile)
+            outfile.flush()
+        finally:
+            outfile.close()
+        return
 
-        file = OfficeFile(args.infile)
-        file.load_key(password=password)
+    if not olefile.isOleFile(args.infile):
+        raise exceptions.FileFormatError("Not an OLE file")
 
-        file.decrypt(args.outfile)
+    file = OfficeFile(args.infile)
+    file.load_key(password=password)
+
+    try:
+        if args.outfile is None:
+            _decrypt_to_stdout(file, args.authenticated)
+        else:
+            _decrypt_to_path(file, args.outfile, args.authenticated)
+    except exceptions.DecryptionError as exc:
+        # Includes InvalidKeyError.  Nothing has been delivered to stdout or to
+        # the requested output path at this point.
+        print("msoffcrypto-tool: {}".format(exc), file=sys.stderr)
+        sys.exit(1)
+    except OSError as exc:
+        # Read/write failure: staged data (if any) has already been discarded.
+        print("msoffcrypto-tool: {}".format(exc), file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

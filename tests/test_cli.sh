@@ -51,3 +51,37 @@ msoffcrypto-tool -e -p Password1234_ outputs/example.xlsx /tmp/example_password.
 msoffcrypto-tool --test /tmp/example_password.xlsx && : ; [ $? = 0 ]
 msoffcrypto-tool -p Password1234_ /tmp/example_password.xlsx /tmp/example.xlsx
 diff /tmp/example.xlsx outputs/example.xlsx
+
+# Authenticated decryption (Agile only)
+
+msoffcrypto-tool --authenticated -p Password1234_ inputs/example_password.docx /tmp/authenticated.docx
+diff /tmp/authenticated.docx outputs/example.docx
+
+msoffcrypto-tool --authenticated -p Password1234_ inputs/example_password.xlsx /tmp/authenticated.xlsx
+diff /tmp/authenticated.xlsx outputs/example.xlsx
+
+# stdout output
+msoffcrypto-tool --authenticated -p Password1234_ inputs/example_password.docx > /tmp/authenticated_stdout.docx
+diff /tmp/authenticated_stdout.docx outputs/example.docx
+
+# wrong password: non-zero exit, empty stdout, OUT untouched / not created
+if msoffcrypto-tool --authenticated -p wrong inputs/example_password.docx > /tmp/authenticated_bad.bin 2>/dev/null; then
+    exit 1
+fi
+[ ! -s /tmp/authenticated_bad.bin ]
+rm -f /tmp/authenticated_missing.docx
+if msoffcrypto-tool --authenticated -p wrong inputs/example_password.docx /tmp/authenticated_missing.docx 2>/dev/null; then
+    exit 1
+fi
+[ ! -e /tmp/authenticated_missing.docx ]
+printf 'ORIGINAL' > /tmp/authenticated_existing.docx
+if msoffcrypto-tool --authenticated -p wrong inputs/example_password.docx /tmp/authenticated_existing.docx 2>/dev/null; then
+    exit 1
+fi
+[ "$(cat /tmp/authenticated_existing.docx)" = "ORIGINAL" ]
+
+# non-Agile format: DecryptionError -> non-zero exit
+if msoffcrypto-tool --authenticated -p Password1234_ inputs/ecma376standard_password.docx /tmp/authenticated_standard.docx 2>/dev/null; then
+    exit 1
+fi
+[ ! -e /tmp/authenticated_standard.docx ]

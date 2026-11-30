@@ -53,6 +53,22 @@ msoffcrypto-tool document.doc --test -v
 
 It returns `1` if the file is encrypted, `0` if not.
 
+#### Authenticated decryption (Agile only)
+
+With `--authenticated`, the ECMA-376 Agile payload HMAC is verified before any
+plaintext is released. Nothing is written to the output until the HMAC, the
+declared payload length and the resulting OOXML (ZIP) structure all check out:
+
+```
+msoffcrypto-tool --authenticated -p Passw0rd encrypted.docx decrypted.docx
+```
+
+Omit `OUT` to write the complete plaintext to stdout. On failure (wrong password,
+tampered ciphertext, length mismatch, or a non-Agile document) the tool exits
+non-zero, writes the error to stderr, writes nothing to stdout, leaves an
+existing `OUT` untouched and does not create a missing one. On success the
+plaintext atomically replaces `OUT` (or is written to stdout).
+
 #### Encryption (OOXML only, experimental)
 
 > [!IMPORTANT]
@@ -121,6 +137,12 @@ file.load_key(secret_key=binascii.unhexlify("AE8C36E68B4BB9EA46E5544A5FDB6693875
 # Check the HMAC of the data payload before decryption (default: False)
 # Currently, the verify_integrity option is only meaningful for ECMA-376 Agile Encryption
 file.decrypt(open("decrypted.docx", "wb"), verify_integrity=True)
+
+# Authenticated decryption (default: False, Agile only): the payload HMAC, the
+# declared plaintext length and the OOXML/ZIP structure are all verified on the
+# exact bytes that are decrypted, and outfile is written only if everything
+# matches. outfile only needs to support write().
+file.decrypt(open("decrypted.docx", "wb"), authenticated=True)
 ```
 
 Supported key types are

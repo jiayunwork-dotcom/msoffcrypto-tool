@@ -549,7 +549,12 @@ class Xls97File(base.BaseOfficeFile):
             else:
                 raise exceptions.DecryptionError("Unsupported encryption method")
 
-    def decrypt(self, outfile):
+    def decrypt(self, outfile, authenticated=False):
+        if authenticated:
+            raise exceptions.DecryptionError(
+                "Authenticated decryption is only supported for Agile encryption"
+            )
+
         # fd, _outfile_path = tempfile.mkstemp()
 
         # shutil.copyfile(os.path.realpath(self.file.name), _outfile_path)

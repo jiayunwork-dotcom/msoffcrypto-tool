@@ -1,6 +1,8 @@
 import base64
 import io
 import logging
+import shutil
+import tempfile
 import zipfile
 from struct import unpack
 from xml.dom.minidom import parseString
@@ -244,7 +246,7 @@ class OOXMLFile(base.BaseOfficeFile):
         else:
             raise exceptions.DecryptionError("No key specified")
 
-    def decrypt(self, outfile, verify_integrity=False):
+    def decrypt(self, outfile, verify_integrity=False, authenticated=False):
         """
         >>> from msoffcrypto import exceptions
         >>> from io import BytesIO; outfile = BytesIO()
@@ -254,7 +256,17 @@ class OOXMLFile(base.BaseOfficeFile):
         ...     officefile.decrypt(outfile)
         Traceback (most recent call last):
         msoffcrypto.exceptions.DecryptionError: Unencrypted document
+
+        When ``authenticated`` is true, the decrypted payload is only written to
+        ``outfile`` after the payload HMAC, the declared/actual length and the
+        resulting OOXML package have all been verified.  This is only supported
+        for ECMA-376 Agile encryption; any other encryption method raises
+        :class:`msoffcrypto.exceptions.DecryptionError`.
         """
+        if authenticated:
+            self._decrypt_authenticated(outfile)
+            return
+
         if self.type == "agile":
             with self.file.openstream("EncryptedPackage") as stream:
                 if verify_integrity:
@@ -293,6 +305,51 @@ class OOXMLFile(base.BaseOfficeFile):
             raise exceptions.InvalidKeyError(
                 "The file could not be decrypted with this password"
             )
+
+    def _decrypt_authenticated(self, outfile):
+        r"""
+        Authenticate and decrypt an ECMA-376 Agile payload, then deliver it.
+
+        The plaintext is staged on disk (never fully buffered in memory) and is
+        only copied to ``outfile`` once the HMAC, the declared plaintext length
+        and the OOXML (ZIP) structure have all been verified.  ``outfile`` only
+        needs to support ``write()``.  On any failure the staged data is
+        discarded and nothing is written to ``outfile``.
+        """
+        if self.type != "agile":
+            raise exceptions.DecryptionError(
+                "Authenticated decryption is only supported for Agile encryption"
+            )
+
+        # Staging the plaintext on disk keeps the extra memory footprint bounded
+        # (the ciphertext is read in chunks of at most 64 KiB by the method).
+        with self.file.openstream("EncryptedPackage") as stream:
+            with tempfile.TemporaryFile() as staged:
+                try:
+                    ECMA376Agile.decrypt_authenticated(
+                        self.secret_key,
+                        self.info["keyDataSalt"],
+                        self.info["keyDataHashAlgorithm"],
+                        self.info["keyDataBlockSize"],
+                        self.info["encryptedHmacKey"],
+                        self.info["encryptedHmacValue"],
+                        stream,
+                        staged,
+                    )
+
+                    staged.seek(0)
+                    if not zipfile.is_zipfile(staged):
+                        raise exceptions.InvalidKeyError(
+                            "The file could not be decrypted with this password"
+                        )
+
+                    staged.seek(0)
+                    shutil.copyfileobj(staged, outfile, 64 * 1024)
+                except BaseException:
+                    # Discard the staged plaintext; nothing is delivered.
+                    staged.seek(0)
+                    staged.truncate()
+                    raise
 
     def encrypt(self, password, outfile):
         """
