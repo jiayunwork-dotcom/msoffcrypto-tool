@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from msoffcrypto import exceptions
 from msoffcrypto.method.container.ecma376_encrypted import ECMA376Encrypted
+from msoffcrypto.streaming import MAX_CHUNK_SIZE, write_all
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -539,9 +540,11 @@ class ECMA376Agile:
         stream (which may have changed) and never receives plaintext that was not
         authenticated.
 
-        Ciphertext and plaintext are staged in small, bounded buffers: reads never
-        request more than 64 KiB at a time and each Agile segment is at most
-        4096 bytes.  ``outfile`` only needs to support ``write()``.
+        Ciphertext and plaintext are processed in small, bounded buffers:
+        reads never request more than :data:`~msoffcrypto.streaming.MAX_CHUNK_SIZE`
+        (64 KiB) and each Agile segment is at most 4096 plaintext bytes.
+        ``outfile`` only needs to support ``write()``; partial write return
+        values are honoured and invalid returns raise :class:`OSError`.
 
         Raises:
             InvalidKeyError: if the HMAC does not match, if the ciphertext length
@@ -551,7 +554,6 @@ class ECMA376Agile:
         # NOTE: See https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-offcrypto/9e61da63-8ddb-4c0a-b25d-f85d990f44c8
         SEGMENT_LENGTH = 4096
         BLOCK_SIZE = 16
-        MAX_REQUEST = 64 * 1024
 
         hmacKey, hmacValue, hashCalc = ECMA376Agile._get_integrity_parameters(
             secretKey,
@@ -567,20 +569,20 @@ class ECMA376Agile:
             """Read exactly ``size`` bytes, tolerating short reads.
 
             Every byte read is also fed into the HMAC, including the length
-            header.  A short read is never treated as EOF.
+            header.  A short read is never treated as EOF; reads never ask
+            for more than ``MAX_CHUNK_SIZE`` bytes at once.
             """
-            chunks = []
-            remaining = size
-            while remaining:
-                chunk = stream.read(min(remaining, MAX_REQUEST))
+            buffer = bytearray()
+            while len(buffer) < size:
+                wanted = min(size - len(buffer), MAX_CHUNK_SIZE)
+                chunk = stream.read(wanted)
                 if not chunk:
                     raise exceptions.InvalidKeyError(
                         "EncryptedPackage stream is truncated or has been modified"
                     )
                 msg_hmac.update(chunk)
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            return b"".join(chunks)
+                buffer.extend(chunk)
+            return bytes(buffer)
 
         (totalSize,) = unpack("<Q", read_exact(8))
         logger.debug("totalSize: {}".format(totalSize))
@@ -599,7 +601,9 @@ class ECMA376Agile:
             iv = iv[:keyDataBlockSize]
             plaintext = _decrypt_aes_cbc(ciphertext, secretKey, iv)
 
-            outfile.write(plaintext[:plainLength])
+            # Deliver through the contract-aware writer so a sink that accepts
+            # only part of a write still receives the whole segment.
+            write_all(outfile, plaintext[:plainLength])
             produced += plainLength
             remaining -= plainLength
             segment += 1
@@ -608,7 +612,7 @@ class ECMA376Agile:
         # trailing ciphertext means the payload is longer than declared.
         trailing = 0
         while True:
-            chunk = stream.read(MAX_REQUEST)
+            chunk = stream.read(MAX_CHUNK_SIZE)
             if not chunk:
                 break
             msg_hmac.update(chunk)

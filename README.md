@@ -63,11 +63,42 @@ declared payload length and the resulting OOXML (ZIP) structure all check out:
 msoffcrypto-tool --authenticated -p Passw0rd encrypted.docx decrypted.docx
 ```
 
-Omit `OUT` to write the complete plaintext to stdout. On failure (wrong password,
-tampered ciphertext, length mismatch, or a non-Agile document) the tool exits
-non-zero, writes the error to stderr, writes nothing to stdout, leaves an
-existing `OUT` untouched and does not create a missing one. On success the
-plaintext atomically replaces `OUT` (or is written to stdout).
+Omit `OUT` to write the complete plaintext to binary standard output:
+
+```
+msoffcrypto-tool --authenticated -p Passw0rd encrypted.docx > decrypted.docx
+```
+
+On failure (wrong password, tampered ciphertext, length mismatch, or a
+non-Agile document) the tool prints an error to standard error and exits with
+status `1`, writes nothing to standard output, leaves an existing `OUT`
+untouched and does not create a missing one.
+
+##### File publishing (atomic `OUT`)
+
+When `OUT` is given together with `--authenticated`, the plaintext is never
+written directly to the destination path. Instead the CLI:
+
+1. creates exactly one temporary file (`.msoffcrypto-*`) **in the target
+   directory** (so the final rename stays on one filesystem);
+2. decrypts and verifies into that temporary file, chunking all reads and
+   writes at at most 64 KiB;
+3. flushes and `fsync`s the temporary file;
+4. copies the permission bits of an existing `OUT` onto the temporary file
+   (a new target gets the secure `0600` default);
+5. atomically replaces `OUT` with `os.replace`.
+
+If verification fails or an I/O error prevents the replacement, the temporary
+file is removed; an existing `OUT` keeps its original content and permission
+bits, and if no `OUT` existed before, none is created. The unauthenticated
+decryption path (`msoffcrypto-tool -p ... INPUT OUTPUT`) keeps its previous
+direct-to-file behaviour.
+
+The repository's Agile fixtures `tests/inputs/example_password.docx` and
+`tests/inputs/example_password.xlsx` (password `Password1234_`) are covered
+by `tests/test_authenticated.py` and `tests/test_delivery_contract.py`,
+including short-read input streams, partial-write output streams and the
+atomic publishing rules above.
 
 #### Encryption (OOXML only, experimental)
 
@@ -144,6 +175,66 @@ file.decrypt(open("decrypted.docx", "wb"), verify_integrity=True)
 # matches. outfile only needs to support write().
 file.decrypt(open("decrypted.docx", "wb"), authenticated=True)
 ```
+
+##### Authenticated streaming and custom write sinks
+
+`OOXMLFile.decrypt(outfile, authenticated=True)` delivers the verified plaintext
+through a bounded, resumable writer. `outfile` may be **any object with a
+`write(data)` method** -- a binary file, `io.BytesIO`, a socket/file wrapper or
+a custom sink:
+
+```python
+import msoffcrypto
+
+class ChunkedSink:
+    """A write-only sink that accepts at most ``limit`` bytes per write."""
+
+    def __init__(self, limit=7):
+        self._buffer = bytearray()
+        self.limit = limit
+
+    def write(self, data):
+        accepted = data[: self.limit]   # the sink only takes part of the chunk
+        self._buffer.extend(accepted)
+        return len(accepted)            # report the number of bytes actually written
+
+    def getvalue(self):
+        return bytes(self._buffer)
+
+
+with open("encrypted.docx", "rb") as f:
+    office_file = msoffcrypto.OfficeFile(f)
+    office_file.load_key(password="Passw0rd")
+    sink = ChunkedSink()
+    office_file.decrypt(sink, authenticated=True)
+
+# Every byte is delivered exactly once even though each write() only accepts
+# a few bytes; the library resumes from the returned write count.
+assert sink.getvalue() == open("decrypted.docx", "rb").read()
+```
+
+The delivery contract is:
+
+* A `write(data)` call may return an integer `n` with `1 <= n <= len(data)`;
+  the library continues with the unwritten remainder starting at `n`.
+* Returning `0`, `None`, a negative number, a count greater than `len(data)`,
+  a boolean or a non-integer raises `OSError`. An `OSError` raised by the sink
+  itself is propagated unchanged.
+* The library never closes, flushes or seeks (rewinds) the caller's stream.
+  If delivery fails after some writes, the already-received prefix may remain.
+* The `EncryptedPackage` stream is read exactly once; every input `read()` and
+  every output `write()` transfers at most 65536 bytes, and the newly allocated
+  plaintext/ciphertext buffers stay below 1 MiB (the caller's stream and
+  olefile's internal read buffers are excluded).
+* On authentication, length or ZIP-structure failure nothing is delivered to
+  `outfile`: the plaintext is verified in a private spool first (RAM for
+  documents up to 512 KiB, otherwise a private temporary file).
+
+For publishing to a path from library code, the CLI's rules above (one
+temporary file in the target directory, fsync, permission preservation, atomic
+`os.replace`, cleanup on failure) are the recommended pattern; the CLI entry
+point `python -m msoffcrypto --authenticated INPUT [OUTPUT] -p PASSWORD`
+implements exactly that.
 
 Supported key types are
 

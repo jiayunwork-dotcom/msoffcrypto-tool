@@ -1,7 +1,6 @@
 import base64
 import io
 import logging
-import shutil
 import tempfile
 import zipfile
 from struct import unpack
@@ -14,9 +13,18 @@ from msoffcrypto.format import base
 from msoffcrypto.format.common import _parse_encryptionheader, _parse_encryptionverifier
 from msoffcrypto.method.ecma376_agile import ECMA376Agile
 from msoffcrypto.method.ecma376_standard import ECMA376Standard
+from msoffcrypto.streaming import copy_chunked
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
+
+#: In-memory cap for the private verification spool.  Documents up to this
+#: size are verified entirely in RAM (so a CLI ``OUTPUT`` publish writes the
+#: plaintext to its single target-directory temp file exactly once); larger
+#: documents spill to a private temporary file.  Together with the per-segment
+#: crypto buffers and the 64 KiB delivery chunks this keeps newly allocated
+#: plaintext/ciphertext buffers comfortably below 1 MiB.
+_STAGE_SPOOL_MAX_BYTES = 512 * 1024
 
 
 def _is_ooxml(file):
@@ -262,6 +270,16 @@ class OOXMLFile(base.BaseOfficeFile):
         resulting OOXML package have all been verified.  This is only supported
         for ECMA-376 Agile encryption; any other encryption method raises
         :class:`msoffcrypto.exceptions.DecryptionError`.
+
+        ``outfile`` only needs to provide ``write(data)``.  A ``write`` call may
+        return an integer between ``1`` and ``len(data)`` (the number of bytes
+        actually accepted); delivery then resumes at the unwritten remainder.
+        Returning ``0``, ``None``, a negative number, a value larger than the
+        chunk, a boolean or a non-integer raises :class:`OSError`; an
+        :class:`OSError` raised by the stream itself is propagated unchanged.
+        The library never closes, flushes or seeks ``outfile``.  Reads from the
+        EncryptedPackage stream and writes to ``outfile`` are chunked at at
+        most 64 KiB.
         """
         if authenticated:
             self._decrypt_authenticated(outfile)
@@ -310,46 +328,47 @@ class OOXMLFile(base.BaseOfficeFile):
         r"""
         Authenticate and decrypt an ECMA-376 Agile payload, then deliver it.
 
-        The plaintext is staged on disk (never fully buffered in memory) and is
-        only copied to ``outfile`` once the HMAC, the declared plaintext length
-        and the OOXML (ZIP) structure have all been verified.  ``outfile`` only
-        needs to support ``write()``.  On any failure the staged data is
-        discarded and nothing is written to ``outfile``.
+        The EncryptedPackage stream is read exactly once and the HMAC and
+        declared length are checked while decrypting.  The plaintext accumulates
+        in a private spool (RAM for documents up to
+        :data:`_STAGE_SPOOL_MAX_BYTES`, otherwise a private temporary file) and
+        is only copied to ``outfile`` -- through the contract-aware chunked
+        writer -- once the HMAC, the declared length and the OOXML (ZIP)
+        structure have all been verified.  ``outfile`` only needs to support
+        ``write()``; it is never closed or rewound.  On any failure the spool
+        is discarded and nothing is written to ``outfile`` by this method.
         """
         if self.type != "agile":
             raise exceptions.DecryptionError(
                 "Authenticated decryption is only supported for Agile encryption"
             )
 
-        # Staging the plaintext on disk keeps the extra memory footprint bounded
-        # (the ciphertext is read in chunks of at most 64 KiB by the method).
+        # The ciphertext is consumed once inside decrypt_authenticated(); the
+        # spool keeps the plaintext out of the caller's stream until every
+        # check has passed, and bounds the live memory footprint.
         with self.file.openstream("EncryptedPackage") as stream:
-            with tempfile.TemporaryFile() as staged:
-                try:
-                    ECMA376Agile.decrypt_authenticated(
-                        self.secret_key,
-                        self.info["keyDataSalt"],
-                        self.info["keyDataHashAlgorithm"],
-                        self.info["keyDataBlockSize"],
-                        self.info["encryptedHmacKey"],
-                        self.info["encryptedHmacValue"],
-                        stream,
-                        staged,
+            with tempfile.SpooledTemporaryFile(
+                max_size=_STAGE_SPOOL_MAX_BYTES
+            ) as staged:
+                ECMA376Agile.decrypt_authenticated(
+                    self.secret_key,
+                    self.info["keyDataSalt"],
+                    self.info["keyDataHashAlgorithm"],
+                    self.info["keyDataBlockSize"],
+                    self.info["encryptedHmacKey"],
+                    self.info["encryptedHmacValue"],
+                    stream,
+                    staged,
+                )
+
+                staged.seek(0)
+                if not zipfile.is_zipfile(staged):
+                    raise exceptions.InvalidKeyError(
+                        "The file could not be decrypted with this password"
                     )
 
-                    staged.seek(0)
-                    if not zipfile.is_zipfile(staged):
-                        raise exceptions.InvalidKeyError(
-                            "The file could not be decrypted with this password"
-                        )
-
-                    staged.seek(0)
-                    shutil.copyfileobj(staged, outfile, 64 * 1024)
-                except BaseException:
-                    # Discard the staged plaintext; nothing is delivered.
-                    staged.seek(0)
-                    staged.truncate()
-                    raise
+                staged.seek(0)
+                copy_chunked(staged, outfile)
 
     def encrypt(self, password, outfile):
         """

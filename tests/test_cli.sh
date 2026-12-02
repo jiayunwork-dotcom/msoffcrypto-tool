@@ -4,8 +4,18 @@ set -ev
 
 cd "$(dirname "$0")"
 
+# Allow overriding the interpreter via PYTHON; prefer python3 (present on
+# modern systems) and fall back to a bare ``python`` binary.
+if [ -n "${PYTHON:-}" ]; then
+    MSOFFCRYPTO_PYTHON="$PYTHON"
+elif command -v python3 >/dev/null 2>&1; then
+    MSOFFCRYPTO_PYTHON=python3
+else
+    MSOFFCRYPTO_PYTHON=python
+fi
+
 msoffcrypto-tool () {
-    python ../msoffcrypto "$@"
+    "$MSOFFCRYPTO_PYTHON" ../msoffcrypto "$@"
 }
 
 # Decryption
